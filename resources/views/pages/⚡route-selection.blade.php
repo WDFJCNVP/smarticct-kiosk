@@ -19,6 +19,55 @@ new class extends Component
 
     #[Locked]
     public ?int $pinVerifiedAt = null;
+    public int $passengerCount = 1;
+
+    #[Locked]
+    public bool $countConfirmed = false;
+
+    #[Computed]
+    public function seatsLeft(): int
+    {
+        $v = $this->selectedVehicle;
+
+        return $v ? max(0, (int) $v['capacity_max'] - (int) $v['capacity_current']) : 0;
+    }
+
+    #[Computed]
+    public function totalFare(): float
+    {
+        $v = $this->selectedVehicle;
+
+        return $v ? round((float) $v['fare'] * $this->passengerCount, 2) : 0.0;
+    }
+
+    public function setPassengerCount(int|string $count): void
+    {
+        $this->passengerCount = max(1, min((int) $count, max(1, $this->seatsLeft)));
+        $this->countConfirmed = false;
+    }
+
+    public function adjustPassengerCount(int $by): void
+    {
+        $this->setPassengerCount($this->passengerCount + $by);
+    }
+
+    public function updatedSelectedRide(): void
+    {
+        $this->passengerCount = 1;
+        $this->countConfirmed = false;
+    }
+
+    public function continueToConfirm(): void
+    {
+        if (! $this->selectedVehicle || $this->seatsLeft < 1) {
+            return;
+        }
+
+        $this->countConfirmed = true;
+
+        Flux::modal('passenger-count')->close();
+        Flux::modal('confirm-ride')->show();
+    }
 
     public function mount(): void
     {
@@ -55,11 +104,18 @@ new class extends Component
     public function onQueueUpdated(): void
     {
         $this->fetchLiveRoutes();
+
+        // Only react if seats were taken and the chosen count no longer fits
+        if ($this->selectedVehicle && $this->passengerCount > max(1, $this->seatsLeft)) {
+            $this->setPassengerCount($this->passengerCount);
+        }
     }
 
     public function clearSelection(): void
     {
         $this->selectedRide = null;
+        $this->passengerCount = 1;
+        $this->countConfirmed = false;
     }
 
     #[Computed]
@@ -89,13 +145,17 @@ new class extends Component
         $this->pinVerifiedAt = now()->timestamp;
 
         Flux::modal('verify-pin-modal')->close();
-        Flux::modal('confirm-ride')->show();
+        // Count already chosen (PIN expired at the last step) -> straight to confirm
+        Flux::modal($this->countConfirmed ? 'confirm-ride' : 'passenger-count')->show();
 
         return true;
     }
 
     public function startPaymentFlow(): void
     {
+        $this->passengerCount = 1;
+        $this->countConfirmed = false;
+
         if (! $this->selectedVehicle || ! session()->has('kiosk_card')) {
             return;
         }
@@ -108,9 +168,9 @@ new class extends Component
             return;
         }
 
-        // Otherwise show the confirmation modal
-        Flux::modal('confirm-ride')->show();
-}
+        // Ask how many passengers before the confirmation modal
+        Flux::modal('passenger-count')->show();
+    }
 
     /**
      * The charge request got no usable answer. Leave a trail for staff and tell the person to
@@ -122,7 +182,8 @@ new class extends Component
             'user_id'     => session('kiosk_user.id'),
             'card_uid'    => session('kiosk_card.uid'),
             'destination' => $this->selectedRoute,
-            'fare'        => $this->selectedVehicle['fare'] ?? null,
+            'fare'        => $this->totalFare,
+            'passenger_count' => $this->passengerCount,
             'reason'      => $reason,
         ]);
 
@@ -133,6 +194,12 @@ new class extends Component
     public function confirmPayment(): void
     {
         if (! $this->selectedVehicle || ! session()->has('kiosk_card')) {
+            return;
+        }
+
+        if (! $this->countConfirmed || $this->passengerCount > $this->seatsLeft) {
+            Flux::modal('confirm-ride')->close();
+            Flux::modal('passenger-count')->show();
             return;
         }
 
@@ -156,7 +223,8 @@ new class extends Component
                 ->post("{$baseUrl}/api/cards/tap", [
                     'uid'              => $card['uid'],
                     'transaction_type' => 'fare_payment',
-                    'amount'           => $this->selectedVehicle['fare'],
+                    'amount'           => $this->totalFare,
+                    'passenger_count'  => $this->passengerCount,
                     'destination'      => $this->selectedRoute,
                     'vehicle_type'     => $this->selectedVehicle['type'],
                 ]);
@@ -170,7 +238,7 @@ new class extends Component
             $result = $response->json();
 
             if (($result['success'] ?? false) === true) {
-                $newBalance = $result['balance_after'] ?? max(0, (float)($card['balance'] ?? 0) - (float)$this->selectedVehicle['fare']);
+                $newBalance = $result['balance_after'] ?? max(0, (float)($card['balance'] ?? 0) - $this->totalFare);
                 
                 $card['balance'] = $newBalance;
                 session(['kiosk_card' => $card]);
@@ -183,7 +251,9 @@ new class extends Component
                     'destination'    => $this->selectedRoute,
                     'vehicle_type'   => $this->selectedVehicle['type'],
                     'plate_number'   => $this->selectedVehicle['plate_number'] ?? 'N/A',
-                    'fare'           => (float) $this->selectedVehicle['fare']
+                    'fare'               => $this->totalFare,
+                    'fare_per_passenger' => (float) $this->selectedVehicle['fare'],
+                    'passenger_count'    => $this->passengerCount,
                 ];
 
                 ThermalReceiptService::printCommuterFareSlip($receiptData);
@@ -381,6 +451,77 @@ new class extends Component
 
     <x-kiosk.payment-unconfirmed what="payment" />
 
+    {{-- Passenger Count Modal --}}
+    <flux:modal name="passenger-count" class="w-[760px] max-w-[92vw] !bg-k-800 !border-2 !border-white/30 !rounded-[2rem] !p-8 shadow-2xl">
+        @if ($this->selectedVehicle)
+            <div class="space-y-6">
+                <div>
+                    <h2 class="font-primary text-[34px] font-extrabold leading-tight text-white">How many passengers?</h2>
+                    <p class="mt-1 font-secondary text-xl text-tx-3">
+                        Iriga → {{ $this->selectedRoute }} · ₱{{ number_format($this->selectedVehicle['fare'], 2) }} each · {{ $this->seatsLeft }} {{ \Illuminate\Support\Str::plural('seat', $this->seatsLeft) }} left
+                    </p>
+                </div>
+
+                {{-- Pre-numbered choices --}}
+                <div class="grid grid-cols-4 gap-4">
+                    @foreach ([1, 2, 3, 4] as $n)
+                        @php
+                            $disabled = $n > $this->seatsLeft;
+                            $active   = $passengerCount === $n;
+                        @endphp
+                        <flux:card
+                            wire:key="pax-{{ $n }}"
+                            wire:click="setPassengerCount({{ $n }})"
+                            class="grid h-[130px] place-items-center !rounded-3xl border-2 text-center transition
+                                   {{ $disabled ? 'pointer-events-none opacity-40' : 'cursor-pointer' }}
+                                   {{ $active ? '!border-secondary !bg-k-700 ring-2 ring-secondary' : '!border-white/15 !bg-k-800' }}"
+                        >
+                            <div class="font-primary text-[52px] font-extrabold leading-none text-white tabular-nums">{{ $n }}</div>
+                            <div class="font-secondary text-lg text-tx-3">{{ $n === 1 ? 'passenger' : 'passengers' }}</div>
+                        </flux:card>
+                    @endforeach
+                </div>
+
+                {{-- Custom number --}}
+                <div class="flex items-center justify-between gap-6 rounded-3xl border-2 border-white/15 bg-k-800 p-4">
+                    <span class="font-secondary text-xl text-tx-2">Other number</span>
+                    <div class="flex items-center gap-3">
+                        <button type="button" wire:click="adjustPassengerCount(-1)" @disabled($passengerCount <= 1)
+                            class="grid size-16 place-items-center rounded-2xl border-2 border-white/15 bg-k-700 text-white disabled:opacity-40">
+                            <flux:icon name="minus" class="size-8" />
+                        </button>
+
+                        <input
+                            wire:key="pax-input-{{ $passengerCount }}"
+                            type="number" inputmode="numeric" min="1" max="{{ $this->seatsLeft }}"
+                            value="{{ $passengerCount }}"
+                            wire:change="setPassengerCount($event.target.value)"
+                            class="h-16 w-28 rounded-2xl border-2 border-white/15 bg-k-700 text-center font-primary text-[32px] font-extrabold text-white tabular-nums"
+                        />
+
+                        <button type="button" wire:click="adjustPassengerCount(1)" @disabled($passengerCount >= $this->seatsLeft)
+                            class="grid size-16 place-items-center rounded-2xl border-2 border-white/15 bg-k-700 text-white disabled:opacity-40">
+                            <flux:icon name="plus" class="size-8" />
+                        </button>
+                    </div>
+                </div>
+
+                <div class="flex items-center justify-between text-[22px]">
+                    <span class="text-tx-2">Total fare</span>
+                    <span class="font-primary text-[38px] font-extrabold text-secondary tabular-nums">₱{{ number_format($this->totalFare, 2) }}</span>
+                </div>
+
+                <div class="flex items-center gap-4 pt-2">
+                    <flux:modal.close class="w-[210px]">
+                        <x-kiosk.button variant="second" size="xl" class="w-full">Cancel</x-kiosk.button>
+                    </flux:modal.close>
+
+                    <x-kiosk.button size="xl" class="flex-1" wire:click="continueToConfirm">Continue</x-kiosk.button>
+                </div>
+            </div>
+        @endif
+    </flux:modal>
+
     {{-- Confirmation Modal --}}
     <flux:modal name="confirm-ride" class="w-[680px] max-w-[90vw] !bg-k-800 !border-2 !border-white/30 !rounded-[2rem] !p-8 shadow-2xl">
         @if ($this->selectedVehicle)
@@ -399,8 +540,16 @@ new class extends Component
 
                 <dl class="divide-y divide-white/15 text-[22px]">
                     <div class="flex items-center justify-between py-3">
+                        <dt class="text-tx-2">Fare per passenger</dt>
+                        <dd class="font-primary font-extrabold text-white tabular-nums">₱{{ number_format($this->selectedVehicle['fare'], 2) }}</dd>
+                    </div>
+                    <div class="flex items-center justify-between py-3">
+                        <dt class="text-tx-2">Passengers</dt>
+                        <dd class="font-primary font-extrabold text-white tabular-nums">× {{ $passengerCount }}</dd>
+                    </div>
+                    <div class="flex items-center justify-between py-3">
                         <dt class="text-tx-2">Total fare</dt>
-                        <dd class="font-primary text-[38px] font-extrabold text-secondary tabular-nums">₱{{ number_format($this->selectedVehicle['fare'], 2) }}</dd>
+                        <dd class="font-primary text-[38px] font-extrabold text-secondary tabular-nums">₱{{ number_format($this->totalFare, 2) }}</dd>
                     </div>
                 </dl>
 
