@@ -97,8 +97,17 @@ new class extends Component
                 return;
             }
 
-            // A genuinely wrong email/password. The wording is deliberately the same whether the
-            // email exists or not, so the screen cannot be used to find out who has an account.
+            // The password was right, but the account can't be used here (suspended, blocked,
+            // or no active card). That is not a typing mistake, so show the server's message
+            // and do NOT count it as a failed attempt.
+            if (in_array($response->status(), [403, 422], true)) {
+                $this->errorMessage = $result['message']
+                    ?? 'This account cannot be used here. Please visit the terminal office.';
+                return;
+            }
+
+            // Only a 401 reaches this point: a genuinely wrong email/password.
+            // The wording is deliberately the same whether the email exists or not.
             $lockedFor = max($account->hit(), $device->hit());
 
             if ($lockedFor > 0) {

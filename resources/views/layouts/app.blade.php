@@ -19,6 +19,7 @@
         @vite(['resources/css/app.css', 'resources/js/app.js'])
 
         @livewireStyles
+        @fluxAppearance(['nonce' => Vite::cspNonce()])
 
         {{-- This is a fixed kiosk terminal, not a general browser — it must always render in
              the dark theme regardless of the device's OS/browser light-dark preference. --}}
@@ -190,7 +191,7 @@
         </div>{{-- /kiosk-stage --}}
 
         @livewireScripts
-        @fluxScripts
+        @fluxScripts(['nonce' => Vite::cspNonce()])
 
         @persist('toast')
             <flux:toast position="top end" />
